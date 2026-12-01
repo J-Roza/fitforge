@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Référencés seulement par leur nom depuis Dart : sans ceci, la réduction
+     des ressources en release les supprimerait (notification muette/sans icône). -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@raw/timer_*,@drawable/ic_stat_rest" />

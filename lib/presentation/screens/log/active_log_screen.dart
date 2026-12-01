@@ -16,6 +16,7 @@ import '../../../data/models/log_models.dart';
 import '../../../providers/log_provider.dart';
 import '../../../providers/exercise_provider.dart';
 import '../../../services/health_service.dart';
+import '../../../services/rest_notification_service.dart';
 import '../../../services/tcx_service.dart';
 import '../../widgets/rest_duration_picker.dart';
 import '../../widgets/feeling_icon.dart';
@@ -44,7 +45,8 @@ class ActiveLogScreen extends ConsumerStatefulWidget {
   ConsumerState<ActiveLogScreen> createState() => _ActiveLogScreenState();
 }
 
-class _ActiveLogScreenState extends ConsumerState<ActiveLogScreen> {
+class _ActiveLogScreenState extends ConsumerState<ActiveLogScreen>
+    with WidgetsBindingObserver {
   final Map<String, List<LogSet>> _sets = {};
   final Map<String, String> _notes = {};
   final Map<String, double?> _selectedWeight = {};
@@ -62,12 +64,17 @@ class _ActiveLogScreenState extends ConsumerState<ActiveLogScreen> {
   Timer? _restTimer;
   int _restRemaining = 0;
   int _restTotal = 90;
+  // Heure de fin du repos en cours : la seule référence du minuteur.
+  DateTime? _restEndsAt;
+  bool _inForeground = true;
 
   @override
   void initState() {
     super.initState();
     _startTime = DateTime.now();
     WakelockPlus.enable();
+    WidgetsBinding.instance.addObserver(this);
+    if (!widget.isEditing) RestNotificationService.instance.requestPermission();
     // Atténue (duck) la musique en cours au lieu de la couper : le son du
     // minuteur passe par-dessus, puis la musique reprend son volume normal.
     _beepPlayer.setAudioContext(AudioContext(
@@ -527,33 +534,102 @@ class _ActiveLogScreenState extends ConsumerState<ActiveLogScreen> {
   }
 
   void _startRestTimer() {
+    _restEndsAt = DateTime.now().add(Duration(seconds: _restTotal));
+    setState(() => _restRemaining = _restTotal);
+    _runRestTicker();
+    _syncRestNotifications();
+  }
+
+  /// Le temps restant est toujours recalculé depuis l'heure de fin : si
+  /// l'appli est gelée en arrière-plan ou le téléphone verrouillé, le
+  /// minuteur est juste dès qu'on revient dessus.
+  int _computeRestRemaining() {
+    final end = _restEndsAt;
+    if (end == null) return 0;
+    final ms = end.difference(DateTime.now()).inMilliseconds;
+    return ms <= 0 ? 0 : (ms / 1000).ceil();
+  }
+
+  void _runRestTicker() {
     _restTimer?.cancel();
-    setState(() {
-      _restRemaining = _restTotal;
-    });
-    _restTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+    _restTimer = Timer.periodic(const Duration(milliseconds: 250), (t) {
       if (!mounted) {
         t.cancel();
         return;
       }
-      setState(() {
-        _restRemaining--;
-        // Petit signal à 10 s de la fin : le temps de se remettre en place.
-        if (_restRemaining == 10) HapticFeedback.lightImpact();
-        if (_restRemaining <= 0) {
-          t.cancel();
-          _restRemaining = 0;
-          _playTimerEndAlert();
-        }
-      });
+      _tickRest();
     });
+  }
+
+  /// [silent] : au retour dans l'appli, un repos fini pendant l'absence a
+  /// déjà été signalé par la notification, on ne resonne pas.
+  void _tickRest({bool silent = false}) {
+    if (_restEndsAt == null) return;
+    final previous = _restRemaining;
+    final now = _computeRestRemaining();
+    if (now == previous) return;
+    // Petit signal à 10 s de la fin : le temps de se remettre en place.
+    if (previous > 10 && now <= 10 && now > 0 && _inForeground) {
+      HapticFeedback.lightImpact();
+    }
+    if (now <= 0) {
+      _restTimer?.cancel();
+      _restEndsAt = null;
+      // En arrière-plan, c'est la notification programmée qui alerte.
+      if (_inForeground && !silent) {
+        RestNotificationService.instance.cancelAll();
+        _playTimerEndAlert();
+      }
+    }
+    setState(() => _restRemaining = now);
   }
 
   void _stopRestTimer() {
     _restTimer?.cancel();
+    _restEndsAt = null;
     setState(() {
       _restRemaining = 0;
     });
+    RestNotificationService.instance.cancelAll();
+  }
+
+  /// Aligne les notifications sur le repos en cours : compte à rebours
+  /// permanent, et alerte de fin programmée seulement quand l'appli n'est
+  /// pas à l'écran (au premier plan, c'est le minuteur qui sonne).
+  void _syncRestNotifications() {
+    final end = _restEndsAt;
+    final notif = RestNotificationService.instance;
+    if (end == null) {
+      notif.cancelAll();
+      return;
+    }
+    notif.showCountdown(end);
+    if (!_inForeground) {
+      notif.scheduleEnd(end, ref.read(timerSoundProvider).value ?? 'carillon');
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final notif = RestNotificationService.instance;
+    if (state == AppLifecycleState.resumed) {
+      _inForeground = true;
+      notif.cancelEnd();
+      if (_restEndsAt != null) {
+        _tickRest(silent: true);
+        if (_restEndsAt != null) _runRestTicker();
+      }
+      if (_restEndsAt == null) notif.cancelCountdown();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      if (!_inForeground) return;
+      _inForeground = false;
+      final end = _restEndsAt;
+      if (end != null) {
+        notif.scheduleEnd(
+            end, ref.read(timerSoundProvider).value ?? 'carillon');
+      }
+    }
   }
 
   Future<void> _playTimerEndAlert() async {
@@ -772,6 +848,8 @@ class _ActiveLogScreenState extends ConsumerState<ActiveLogScreen> {
   @override
   void dispose() {
     _restTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    RestNotificationService.instance.cancelAll();
     _pageCtrl.dispose();
     _beepPlayer.dispose();
     WakelockPlus.disable();
@@ -911,8 +989,11 @@ class _ActiveLogScreenState extends ConsumerState<ActiveLogScreen> {
                         if (_restRemaining > 0) {
                           _restRemaining =
                               (picked - elapsed).clamp(1, picked);
+                          _restEndsAt = DateTime.now()
+                              .add(Duration(seconds: _restRemaining));
                         }
                       });
+                      _syncRestNotifications();
                       _saveDraft();
                     },
                     timerLabel: formatRestDuration(_restTotal),
@@ -963,8 +1044,11 @@ class _ActiveLogScreenState extends ConsumerState<ActiveLogScreen> {
 
   /// Prolonge le repos en cours sans toucher à la durée par défaut.
   void _extendRest(int seconds) {
-    if (_restRemaining <= 0) return;
-    setState(() => _restRemaining += seconds);
+    final end = _restEndsAt;
+    if (end == null || _restRemaining <= 0) return;
+    _restEndsAt = end.add(Duration(seconds: seconds));
+    setState(() => _restRemaining = _computeRestRemaining());
+    _syncRestNotifications();
   }
 }
 
